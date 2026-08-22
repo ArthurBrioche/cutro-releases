@@ -7,3 +7,10 @@ Download the latest DMG from the Releases tab. Cadre currently supports
 Apple Silicon Macs running macOS 13 or newer.
 
 The application source code is maintained separately in a private repository.
+The complete MIT-licensed source for Cadre's local Claude plugin and MCP bridge
+is public at
+[ArthurBrioche/cadre-video-editor-plugin](https://github.com/ArthurBrioche/cadre-video-editor-plugin).
+
+For the product boundary and current machine-readable contract, see the
+[Cadre Agent API documentation](https://cadre.cam/agents.html) and
+[current release facts](https://cadre.cam/release-notes.html).
