@@ -13,4 +13,7 @@ is public at
 
 For the product boundary and current machine-readable contract, see the
 [Cadre Agent API documentation](https://cadre.cam/agents.html) and
-[current release facts](https://cadre.cam/release-notes.html).
+[current release facts](https://cadre.cam/release-notes.html). Cadre also
+publishes a [reproducible Agent API handshake and 54-tool discovery
+record](https://cadre.cam/agent-api-evidence.html) with sanitized raw data,
+the dated collector, and explicit limitations.
