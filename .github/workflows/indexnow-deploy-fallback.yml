@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Check out the pull request
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run mocked tests
@@ -36,7 +36,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Check out the fallback
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Poll the live deployment marker
@@ -44,7 +44,7 @@ jobs:
         run: python3 .github/indexnow/indexnow.py probe >> "$GITHUB_OUTPUT"
       - name: Restore the exact submission state
         id: submission_cache
-        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .indexnow-state/${{ steps.deployment.outputs.source_fingerprint }}
           key: cadre-indexnow-${{ steps.deployment.outputs.source_fingerprint }}
@@ -57,7 +57,7 @@ jobs:
         run: python3 .github/indexnow/indexnow.py submit
       - name: Save accepted submission state
         if: success() && steps.submission_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .indexnow-state/${{ steps.deployment.outputs.source_fingerprint }}
           key: cadre-indexnow-${{ steps.deployment.outputs.source_fingerprint }}
