@@ -13,7 +13,13 @@ is public at
 
 For the product boundary and current machine-readable contract, see the
 [Cadre Agent API documentation](https://cadre.cam/agents.html) and
-[current release facts](https://cadre.cam/release-notes.html). Cadre also
+[current release facts](https://cadre.cam/release-notes.html). For the current
+build, see the [version-pinned rc.20 and standalone plugin v1.0.2 handshake and
+57-tool discovery
+record](https://cadre.cam/agent-api-rc20-plugin-v1-0-2-evidence.html). It records
+initialization, ordered tool discovery, and one benign app-state read; the page
+explicitly excludes other tool execution, editing, caption generation, export,
+and model-quality claims. Cadre also
 publishes a [reproducible Agent API handshake and 54-tool discovery
 record](https://cadre.cam/agent-api-evidence.html) with sanitized raw data,
 the dated collector, and explicit limitations.
