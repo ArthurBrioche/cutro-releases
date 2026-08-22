@@ -8,6 +8,7 @@ from pathlib import Path
 
 from indexnow import (
     CADRE_ORIGIN,
+    EXPECTED_SITEMAP_URL_COUNT,
     INDEXNOW_ENDPOINT,
     MARKER_URL,
     MAX_URLS_PER_SUBMISSION,
@@ -32,8 +33,10 @@ VALID_MARKER = {
 }
 VALID_URLS = [
     f"{CADRE_ORIGIN}/",
-    f"{CADRE_ORIGIN}/resources.html",
-    f"{CADRE_ORIGIN}/guides/new-release.html",
+    *[
+        f"{CADRE_ORIGIN}/expected-page-{index}.html"
+        for index in range(1, EXPECTED_SITEMAP_URL_COUNT)
+    ],
 ]
 
 
@@ -233,6 +236,28 @@ class IndexNowTests(unittest.TestCase):
             run_submission(**self.submission_arguments(fetch))
         self.assertFalse(any(call["method"] == "POST" for call in fetch.calls))
         self.assert_state_missing()
+
+    def test_live_sitemap_requires_exact_expected_count_before_key_or_post(self) -> None:
+        for count in (
+            EXPECTED_SITEMAP_URL_COUNT - 1,
+            EXPECTED_SITEMAP_URL_COUNT + 1,
+        ):
+            with self.subTest(count=count):
+                fetch = MockFetch(
+                    sitemap_body=sitemap(
+                        [f"{CADRE_ORIGIN}/page-{index}.html" for index in range(count)]
+                    )
+                )
+                with self.assertRaisesRegex(
+                    FallbackError,
+                    rf"exactly {EXPECTED_SITEMAP_URL_COUNT} canonical URLs; found {count}",
+                ):
+                    run_submission(**self.submission_arguments(fetch))
+                self.assertEqual(
+                    [(call["url"], call["method"]) for call in fetch.calls],
+                    [(SITEMAP_URL, "GET")],
+                )
+                self.assert_state_missing()
 
     def test_key_verification_failure_never_rechecks_marker_or_submits(self) -> None:
         fetch = MockFetch(key_body=b"wrong-test-key")
