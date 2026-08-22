@@ -23,6 +23,9 @@ SITEMAP_URL = f"{CADRE_ORIGIN}/sitemap.xml"
 INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow"
 SITEMAP_NAMESPACE = "http://www.sitemaps.org/schemas/sitemap/0.9"
 MAX_URLS_PER_SUBMISSION = 10_000
+# Deployment contract: update this only after the matching canonical sitemap is
+# live. A cache miss fails closed when the observed count does not match.
+EXPECTED_SITEMAP_URL_COUNT = 25
 
 SOURCE_FINGERPRINT_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
 COMMIT_PATTERN = re.compile(r"^[a-f0-9]{40}$")
@@ -249,7 +252,13 @@ def fetch_sitemap(fetch: Fetch = live_fetch) -> list[str]:
         ),
         "The sitemap",
     )
-    return parse_and_validate_sitemap(response.body)
+    urls = parse_and_validate_sitemap(response.body)
+    if len(urls) != EXPECTED_SITEMAP_URL_COUNT:
+        raise FallbackError(
+            "The live sitemap must contain exactly "
+            f"{EXPECTED_SITEMAP_URL_COUNT} canonical URLs; found {len(urls)}."
+        )
+    return urls
 
 
 def _validate_indexnow_key(key: str | None) -> str:

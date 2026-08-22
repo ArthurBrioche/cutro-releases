@@ -12,9 +12,9 @@ On each hourly or manual run, the workflow:
 2. restores an exact, fingerprint-scoped Actions cache key, with no prefix or
    fallback restore;
 3. exits successfully on a cache hit without reading the sitemap or submitting;
-4. on a miss, validates the live sitemap as 1-10,000 unique canonical
-   `https://cadre.cam` URLs and verifies the configured IndexNow key at its
-   derived public key location;
+4. on a miss, validates the live sitemap as exactly 25 unique canonical
+   `https://cadre.cam` URLs, within IndexNow's 1-10,000 URL submission bound,
+   and verifies the configured IndexNow key at its derived public key location;
 5. re-reads the deploy marker immediately before POST and aborts if the
    fingerprint changed; and
 6. writes cacheable state only after IndexNow returns HTTP 200.
@@ -22,6 +22,11 @@ On each hourly or manual run, the workflow:
 The live job derives the verification URL from the repository Actions secret
 `CADRE_INDEXNOW_KEY`. It never prints the key. Pull-request checks run only the
 mocked unit tests and never receive that secret or make live requests.
+
+The exact count is a deployment contract. Do not merge a count update before
+the matching sitemap is live: a scheduled cache-miss run against the older
+sitemap will fail closed before key verification or submission. Exact cache
+hits keep their existing behavior and do not fetch the sitemap.
 
 Run the tests locally with:
 
