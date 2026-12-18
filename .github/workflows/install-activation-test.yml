@@ -1,0 +1,443 @@
+name: Cadre install and activation test
+
+# Installs Cadre on fresh GitHub-hosted Mac and Windows machines the way a
+# buyer does: download from the cadre.cam button, check the file is a
+# published release, install, open. Then it activates Cadre with a test
+# license through the purchase email's cadre://activate deep link, checks the
+# app reports Pro, and frees the device slot again.
+#
+# Standard runners are free in this public repository. Activation needs the
+# CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL repository secrets;
+# without them the activation steps are skipped with a notice.
+# Logs are public: the key and email are masked and never printed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      activate:
+        description: Activate with the test license, then free the device slot
+        type: boolean
+        default: true
+      platforms:
+        description: Machines to test
+        type: choice
+        options: [both, macos, windows]
+        default: both
+  release:
+    types: [published]
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/install-test/**"
+      - ".github/workflows/install-activation-test.yml"
+  schedule:
+    - cron: "23 6 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  PROBE: .github/install-test/cadre-probe.mjs
+  SITE: https://cadre.cam/
+  GITHUB_TOKEN: ${{ github.token }}
+  RELEASE_TAG: ${{ github.event.release.tag_name }}
+  WANT_ACTIVATION: ${{ github.event_name != 'workflow_dispatch' || inputs.activate }}
+
+jobs:
+  macos:
+    name: macOS
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.platforms != 'windows') &&
+      (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v'))
+    runs-on: macos-15
+    timeout-minutes: 30
+    # One job at a time holds a device slot of the test license.
+    concurrency:
+      group: cadre-test-license-seat
+      cancel-in-progress: false
+    steps:
+      - name: Check out the test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Prepare the test license
+        id: license
+        env:
+          KEY: ${{ secrets.CADRE_TEST_LICENSE_KEY }}
+          EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
+        run: |
+          if [ "$WANT_ACTIVATION" = "true" ] && [ -n "$KEY" ] && [ -n "$EMAIL" ]; then
+            link=$(node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' "$KEY" "$EMAIL")
+            echo "::add-mask::$link"
+            echo "::add-mask::$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$EMAIL")"
+            echo "::add-mask::$(printf '%s' "$EMAIL" | tr '[:upper:]' '[:lower:]')"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            if [ "$WANT_ACTIVATION" = "true" ]; then
+              echo "::notice::Activation skipped: add the CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL repository secrets to test it."
+            fi
+          fi
+
+      - name: Find the Mac download
+        id: download
+        run: |
+          if [[ "$RELEASE_TAG" == v* ]]; then
+            node "$PROBE" release-asset --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --name-pattern '^CADRE\.dmg$' >> "$GITHUB_OUTPUT"
+            echo "source=GitHub release $RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          else
+            node "$PROBE" resolve-download --page "$SITE" --link-id download-btn >> "$GITHUB_OUTPUT"
+            echo "source=cadre.cam download button" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
+      - name: Download it and match it to a published release
+        id: match
+        env:
+          URL: ${{ steps.download.outputs.url }}
+        run: |
+          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/CADRE.dmg" "$URL"
+          node "$PROBE" match-release --file "$RUNNER_TEMP/CADRE.dmg" --repo "$GITHUB_REPOSITORY" --tag-prefix v | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check signature, notarization and Gatekeeper (disk image)
+        id: dmg
+        run: |
+          dmg="$RUNNER_TEMP/CADRE.dmg"
+          hdiutil verify "$dmg"
+          codesign --verify --strict --verbose=2 "$dmg"
+          xcrun stapler validate -v "$dmg"
+          spctl --status || true
+          sudo spctl --global-enable 2>/dev/null || sudo spctl --master-enable 2>/dev/null || true
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg" 2>&1 | tee "$RUNNER_TEMP/spctl-dmg.txt"
+          grep -q "source=Notarized Developer ID" "$RUNNER_TEMP/spctl-dmg.txt"
+
+      - name: Install into Applications
+        id: install
+        env:
+          EXPECTED_VERSION: ${{ steps.match.outputs.version }}
+        run: |
+          mnt="$RUNNER_TEMP/cadre-dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$RUNNER_TEMP/CADRE.dmg"
+          src=$(find "$mnt" -maxdepth 1 -name '*.app' | head -n 1)
+          test -n "$src"
+          ditto "$src" /Applications/Cadre.app
+          hdiutil detach "$mnt"
+          app=/Applications/Cadre.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate -v "$app"
+          spctl --assess --type execute --verbose=4 "$app" 2>&1 | tee "$RUNNER_TEMP/spctl-app.txt"
+          grep -q "source=Notarized Developer ID" "$RUNNER_TEMP/spctl-app.txt"
+          plist="$app/Contents/Info.plist"
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+          echo "Installed Cadre $version ($bundle) from $src"
+          test "$version" = "$EXPECTED_VERSION"
+          test "$bundle" = "com.cutro.app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$plist" | grep -q 'cadre'
+
+      - name: Open Cadre
+        id: launch
+        env:
+          EXPECTED_VERSION: ${{ steps.match.outputs.version }}
+        run: |
+          info="$HOME/Library/Application Support/Cadre/agent-api.json"
+          echo "AGENT_INFO=$info" >> "$GITHUB_ENV"
+          security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" 2>&1 || true
+          rm -f "$info"
+          open -a /Applications/Cadre.app --args --remote-debugging-port=9222
+          node "$PROBE" wait-agent --info "$info" --timeout 180 --expect-version "$EXPECTED_VERSION" >> "$GITHUB_OUTPUT"
+          node "$PROBE" cdp-main --port 9222 --timeout 120 >> "$GITHUB_OUTPUT"
+
+      - name: Screenshots before activation
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          mkdir -p "$RUNNER_TEMP/screenshots"
+          screencapture -x "$RUNNER_TEMP/screenshots/mac-1-desktop-after-launch.png" || echo "screencapture failed"
+          node "$PROBE" cdp-screens --port 9222 --dir "$RUNNER_TEMP/screenshots" --label mac-1-after-launch || true
+
+      - name: Activate through the cadre://activate link
+        id: activate
+        if: steps.license.outputs.enabled == 'true' && steps.launch.outcome == 'success'
+        env:
+          KEY: ${{ secrets.CADRE_TEST_LICENSE_KEY }}
+          EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
+        run: |
+          link=$(node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' "$KEY" "$EMAIL")
+          open "$link"
+          node "$PROBE" wait-license --info "$AGENT_INFO" --expect active --timeout 150 >> "$GITHUB_OUTPUT"
+
+      - name: Free the device slot
+        id: deactivate
+        if: always() && steps.activate.outcome != 'skipped'
+        run: |
+          node "$PROBE" cdp-deactivate --port 9222 --timeout 60 >> "$GITHUB_OUTPUT"
+          node "$PROBE" wait-license --info "$AGENT_INFO" --expect free --timeout 30
+
+      - name: Warn about a held device slot
+        if: failure() && steps.deactivate.outcome == 'failure'
+        run: echo "::warning::The test license may still hold a device slot for this runner. Free it in Stripe metadata (cadre_instances) if the next run says the key is active on too many devices."
+
+      - name: Screenshots after the test
+        if: always() && steps.launch.outcome == 'success' && steps.deactivate.outcome != 'failure'
+        run: |
+          mkdir -p "$RUNNER_TEMP/screenshots"
+          screencapture -x "$RUNNER_TEMP/screenshots/mac-2-desktop-end.png" || echo "screencapture failed"
+          node "$PROBE" cdp-screens --port 9222 --dir "$RUNNER_TEMP/screenshots" --label mac-2-end || true
+
+      - name: Quit Cadre
+        if: always() && steps.install.outcome == 'success'
+        run: osascript -e 'quit app "Cadre"' || pkill -x Cadre || true
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-screenshots
+          path: ${{ runner.temp }}/screenshots
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        env:
+          SOURCE: ${{ steps.download.outputs.source }}
+          URL: ${{ steps.download.outputs.url }}
+          TAG: ${{ steps.match.outputs.tag }}
+          LATEST: ${{ steps.match.outputs.latest_tag }}
+          SHA: ${{ steps.match.outputs.sha256 }}
+          PLAN: ${{ steps.activate.outputs.plan }}
+          EXPIRES: ${{ steps.activate.outputs.expires_at }}
+          R_MATCH: ${{ steps.match.outcome }}
+          R_DMG: ${{ steps.dmg.outcome }}
+          R_INSTALL: ${{ steps.install.outcome }}
+          R_LAUNCH: ${{ steps.launch.outcome }}
+          R_ACTIVATE: ${{ steps.activate.outcome }}
+          R_DEACTIVATE: ${{ steps.deactivate.outcome }}
+        run: |
+          mark() { case "$1" in success) echo "✅ passed";; failure) echo "❌ failed";; skipped) echo "⏭️ skipped";; *) echo "⚪ ${1:-not run}";; esac; }
+          {
+            echo "### macOS (macos-15, Apple silicon)"
+            echo ""
+            echo "Source: ${SOURCE:-unknown} (${URL:-no URL})"
+            echo ""
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Download is published release ${TAG:-?} (latest: ${LATEST:-?}) | $(mark "$R_MATCH") |"
+            echo "| Disk image signed, notarized, accepted by Gatekeeper | $(mark "$R_DMG") |"
+            echo "| Installed app signed, notarized, accepted by Gatekeeper | $(mark "$R_INSTALL") |"
+            echo "| App opens, Agent API answers, main window up | $(mark "$R_LAUNCH") |"
+            echo "| Activation through cadre://activate (plan: ${PLAN:-n/a}, renews: ${EXPIRES:-n/a}) | $(mark "$R_ACTIVATE") |"
+            echo "| Device slot freed | $(mark "$R_DEACTIVATE") |"
+            echo ""
+            [ -n "$SHA" ] && echo "SHA-256: \`$SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.platforms != 'macos') &&
+      (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'windows-v'))
+    runs-on: windows-2025
+    timeout-minutes: 30
+    concurrency:
+      group: cadre-test-license-seat
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Prepare the test license
+        id: license
+        env:
+          KEY: ${{ secrets.CADRE_TEST_LICENSE_KEY }}
+          EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:WANT_ACTIVATION -eq 'true' -and $env:KEY -and $env:EMAIL) {
+            $link = node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' $env:KEY $env:EMAIL
+            Write-Output "::add-mask::$link"
+            Write-Output "::add-mask::$([uri]::EscapeDataString($env:EMAIL))"
+            Write-Output "::add-mask::$($env:EMAIL.ToLowerInvariant())"
+            "enabled=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+            if ($env:WANT_ACTIVATION -eq 'true') {
+              Write-Output "::notice::Activation skipped: add the CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL repository secrets to test it."
+            }
+          }
+
+      - name: Find the Windows download
+        id: download
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RELEASE_TAG -like 'windows-v*') {
+            node $env:PROBE release-asset --repo $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG --name-pattern '-windows-x64\.exe$' >> $env:GITHUB_OUTPUT
+            "source=GitHub release $env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
+          } else {
+            node $env:PROBE resolve-download --page $env:SITE --link-id download-windows-btn >> $env:GITHUB_OUTPUT
+            "source=cadre.cam download button" >> $env:GITHUB_OUTPUT
+          }
+          Get-Content $env:GITHUB_OUTPUT
+
+      - name: Download it and match it to a published release
+        id: match
+        env:
+          URL: ${{ steps.download.outputs.url }}
+          NAME: ${{ steps.download.outputs.name }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installer = Join-Path $env:RUNNER_TEMP $env:NAME
+          curl.exe -fL --retry 3 --retry-delay 5 -o $installer $env:URL
+          "installer=$installer" >> $env:GITHUB_OUTPUT
+          $lines = node $env:PROBE match-release --file $installer --repo $env:GITHUB_REPOSITORY --tag-prefix windows-v
+          $lines | ForEach-Object { Write-Output $_; $_ >> $env:GITHUB_OUTPUT }
+          $sig = Get-AuthenticodeSignature -FilePath $installer
+          Write-Output "Authenticode: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          "authenticode=$($sig.Status)" >> $env:GITHUB_OUTPUT
+
+      - name: Install silently
+        id: install
+        env:
+          INSTALLER: ${{ steps.match.outputs.installer }}
+          EXPECTED_VERSION: ${{ steps.match.outputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $p = Start-Process -FilePath $env:INSTALLER -ArgumentList '/S' -PassThru
+          if (-not $p.WaitForExit(600000)) { throw 'The installer did not finish within 10 minutes.' }
+          if ($p.ExitCode -ne 0) { throw "The installer exited with code $($p.ExitCode)." }
+          $entry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like 'Cadre*' } | Select-Object -First 1
+          $dir = if ($entry -and $entry.InstallLocation) { $entry.InstallLocation.Trim('"') } else { Join-Path $env:LOCALAPPDATA 'Programs\Cadre' }
+          $exe = Join-Path $dir 'Cadre.exe'
+          if (-not (Test-Path $exe)) { throw "Cadre.exe not found in $dir" }
+          $version = (Get-Item $exe).VersionInfo.ProductVersion
+          Write-Output "Installed $exe, version $version, uninstall entry: $($entry.DisplayName) $($entry.DisplayVersion)"
+          if (-not $version.StartsWith($env:EXPECTED_VERSION)) { throw "Installed version $version, expected $env:EXPECTED_VERSION" }
+          $command = (Get-ItemProperty 'HKCU:\Software\Classes\cadre\shell\open\command').'(default)'
+          Write-Output "cadre:// handler: $command"
+          if ($command -notlike "*Cadre.exe*") { throw 'The cadre:// link is not registered to Cadre.' }
+          "exe=$exe" >> $env:GITHUB_OUTPUT
+
+      - name: Open Cadre
+        id: launch
+        env:
+          EXE: ${{ steps.install.outputs.exe }}
+          EXPECTED_VERSION: ${{ steps.match.outputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $info = Join-Path $env:APPDATA 'Cadre\agent-api.json'
+          "AGENT_INFO=$info" >> $env:GITHUB_ENV
+          Remove-Item $info -ErrorAction SilentlyContinue
+          Start-Process -FilePath $env:EXE -ArgumentList '--remote-debugging-port=9222'
+          node $env:PROBE wait-agent --info $info --timeout 180 --expect-version $env:EXPECTED_VERSION >> $env:GITHUB_OUTPUT
+          node $env:PROBE cdp-main --port 9222 --timeout 120 >> $env:GITHUB_OUTPUT
+
+      - name: Screenshots before activation
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'screenshots'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save((Join-Path $dir 'windows-1-desktop-after-launch.png'))
+          } catch { Write-Output "Desktop screenshot failed: $_" }
+          node $env:PROBE cdp-screens --port 9222 --dir $dir --label windows-1-after-launch
+          exit 0
+
+      - name: Activate through the cadre://activate link
+        id: activate
+        if: steps.license.outputs.enabled == 'true' && steps.launch.outcome == 'success'
+        env:
+          KEY: ${{ secrets.CADRE_TEST_LICENSE_KEY }}
+          EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $link = node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' $env:KEY $env:EMAIL
+          Start-Process $link
+          node $env:PROBE wait-license --info $env:AGENT_INFO --expect active --timeout 150 >> $env:GITHUB_OUTPUT
+
+      - name: Free the device slot
+        id: deactivate
+        if: always() && steps.activate.outcome != 'skipped'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node $env:PROBE cdp-deactivate --port 9222 --timeout 60 >> $env:GITHUB_OUTPUT
+          node $env:PROBE wait-license --info $env:AGENT_INFO --expect free --timeout 30
+
+      - name: Warn about a held device slot
+        if: failure() && steps.deactivate.outcome == 'failure'
+        run: Write-Output "::warning::The test license may still hold a device slot for this runner. Free it in Stripe metadata (cadre_instances) if the next run says the key is active on too many devices."
+
+      - name: Screenshots after the test
+        if: always() && steps.launch.outcome == 'success' && steps.deactivate.outcome != 'failure'
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'screenshots'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          node $env:PROBE cdp-screens --port 9222 --dir $dir --label windows-2-end
+          exit 0
+
+      - name: Quit Cadre
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          Get-Process -Name Cadre -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          exit 0
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-screenshots
+          path: ${{ runner.temp }}/screenshots
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        env:
+          SOURCE: ${{ steps.download.outputs.source }}
+          URL: ${{ steps.download.outputs.url }}
+          TAG: ${{ steps.match.outputs.tag }}
+          LATEST: ${{ steps.match.outputs.latest_tag }}
+          SHA: ${{ steps.match.outputs.sha256 }}
+          AUTHENTICODE: ${{ steps.match.outputs.authenticode }}
+          PLAN: ${{ steps.activate.outputs.plan }}
+          EXPIRES: ${{ steps.activate.outputs.expires_at }}
+          R_MATCH: ${{ steps.match.outcome }}
+          R_INSTALL: ${{ steps.install.outcome }}
+          R_LAUNCH: ${{ steps.launch.outcome }}
+          R_ACTIVATE: ${{ steps.activate.outcome }}
+          R_DEACTIVATE: ${{ steps.deactivate.outcome }}
+        run: |
+          function Mark($r) { switch ($r) { 'success' { '✅ passed' } 'failure' { '❌ failed' } 'skipped' { '⏭️ skipped' } default { "⚪ $r" } } }
+          $lines = @(
+            '### Windows (windows-2025, x64)', '',
+            "Source: $env:SOURCE ($env:URL)", '',
+            '| Check | Result |', '|---|---|',
+            "| Download is published release $env:TAG (latest: $env:LATEST); Authenticode: $env:AUTHENTICODE | $(Mark $env:R_MATCH) |",
+            "| Silent install, cadre:// link registered | $(Mark $env:R_INSTALL) |",
+            "| App opens, Agent API answers, main window up | $(Mark $env:R_LAUNCH) |",
+            "| Activation through cadre://activate (plan: $env:PLAN, renews: $env:EXPIRES) | $(Mark $env:R_ACTIVATE) |",
+            "| Device slot freed | $(Mark $env:R_DEACTIVATE) |", ''
+          )
+          if ($env:SHA) { $lines += "SHA-256: ``$env:SHA``" }
+          $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
