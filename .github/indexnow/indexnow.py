@@ -25,8 +25,8 @@ SITEMAP_NAMESPACE = "http://www.sitemaps.org/schemas/sitemap/0.9"
 MAX_URLS_PER_SUBMISSION = 10_000
 # Deployment contract: update this only after the matching canonical sitemap is
 # live. A cache miss fails closed when the observed count does not match.
-# 33 URLs as of the 2026-09-03 sitemap (website/sitemap.xml in the private repo).
-EXPECTED_SITEMAP_URL_COUNT = 33
+# 35 URLs as of the 2026-12-17 sitemap (website/sitemap.xml in the private repo).
+EXPECTED_SITEMAP_URL_COUNT = 35
 
 SOURCE_FINGERPRINT_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
 COMMIT_PATTERN = re.compile(r"^[a-f0-9]{40}$")
