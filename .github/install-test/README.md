@@ -10,7 +10,8 @@ GitHub-hosted machines (macOS 15 on Apple silicon, Windows Server 2025 x64):
 3. Mac: check the disk image and the installed app are signed, notarized and
    accepted by Gatekeeper. Windows: install silently, check the `cadre://`
    link is registered, report the Authenticode status.
-4. Open Cadre. The local Agent API must answer with the expected version, and
+4. Open Cadre. The local Agent API (`agent-api.json` on Mac,
+   `agent-api\connection.json` on Windows) must answer with the expected version, and
    the main window must be up.
 5. With the `CADRE_TEST_LICENSE_KEY` and `CADRE_TEST_LICENSE_EMAIL` repository
    secrets set: open `cadre://activate?key=…&email=…` (the link in the

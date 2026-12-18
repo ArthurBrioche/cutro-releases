@@ -342,7 +342,8 @@ jobs:
           EXPECTED_VERSION: ${{ steps.match.outputs.version }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $info = Join-Path $env:APPDATA 'Cadre\agent-api.json'
+          # The Windows build keeps the Agent API connection file in a private folder.
+          $info = Join-Path $env:APPDATA 'Cadre\agent-api\connection.json'
           "AGENT_INFO=$info" >> $env:GITHUB_ENV
           Remove-Item $info -ErrorAction SilentlyContinue
           Start-Process -FilePath $env:EXE -ArgumentList '--remote-debugging-port=9222'
