@@ -18,6 +18,27 @@ GitHub-hosted machines (macOS 15 on Apple silicon, Windows Server 2025 x64):
    purchase email), wait until the app reports a live Pro license, then call
    the app's own Deactivate so the test frees its device slot.
 
+## Without repository secrets: the encrypted handshake
+
+A manual run can take the license from its owner without storing it in
+GitHub. Start the workflow with `handshake_issue` set to the handshake issue's
+number, then, on a machine signed in to `gh` as the owner, run:
+
+```sh
+node .github/install-test/handshake-respond.mjs --repo ArthurBrioche/cutro-releases \
+  --issue <N> --run <run id> --license /path/to/license.json
+```
+
+`license.json` is `{"key": "CADRE-…", "email": "…"}`. Each job posts a
+single-use X25519 public key on the issue; the responder answers with the
+license sealed to it (HKDF-SHA256 + AES-256-GCM, bound to the run, attempt
+and job). The job accepts replies only from the owner, a member or a
+collaborator, decrypts in memory, masks the values, and deletes both
+comments. The private key never leaves the runner, so the ciphertext is
+useless once the job ends.
+
+## Device slots
+
 The two jobs share one concurrency group, so only one runner holds a device
 slot at a time. Screenshots are uploaded as artifacts, taken only before
 activation and after the slot is freed, because this repository's logs and
