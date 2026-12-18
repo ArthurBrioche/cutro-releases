@@ -12,7 +12,7 @@ On each hourly or manual run, the workflow:
 2. restores an exact, fingerprint-scoped Actions cache key, with no prefix or
    fallback restore;
 3. exits successfully on a cache hit without reading the sitemap or submitting;
-4. on a miss, validates the live sitemap as exactly 33 unique canonical
+4. on a miss, validates the live sitemap as exactly 35 unique canonical
    `https://cadre.cam` URLs, within IndexNow's 1-10,000 URL submission bound,
    and verifies the configured IndexNow key at its derived public key location;
 5. re-reads the deploy marker immediately before POST and aborts if the
