@@ -450,8 +450,241 @@ async function cdpDeactivate(args) {
 }
 
 // ---------------------------------------------------------------------------
+// Test license: from repository secrets, or through an encrypted handshake
+// ---------------------------------------------------------------------------
+//
+// The handshake lets a person (or an agent acting for the owner) hand the
+// test license to one running job without storing it in GitHub:
+//   1. The job makes a single-use X25519 key pair and posts the public key as
+//      a comment on the handshake issue (as github-actions[bot]).
+//   2. The owner answers with the license sealed to that key
+//      (handshake-respond.mjs): ephemeral X25519 + HKDF-SHA256 + AES-256-GCM,
+//      bound to the run id, attempt and job name.
+//   3. The job accepts a reply only from the owner, a member or a
+//      collaborator, decrypts it in memory, masks every form of the values,
+//      and deletes both comments. The private key never leaves the runner and
+//      dies with it, so the public ciphertext is useless afterwards.
+
+export const HANDSHAKE_INFO = 'cadre-install-test-handshake-v1';
+const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+function exportPublicKey(key) {
+  return key.export({ format: 'der', type: 'spki' }).toString('base64');
+}
+
+function importPublicKey(b64) {
+  return crypto.createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' });
+}
+
+function handshakeAesKey(shared, binding) {
+  return Buffer.from(
+    crypto.hkdfSync('sha256', shared, Buffer.alloc(0), Buffer.from(`${HANDSHAKE_INFO}|${binding}`), 32),
+  );
+}
+
+export function handshakeBinding(runId, attempt, job) {
+  return `run=${runId} attempt=${attempt} job=${job}`;
+}
+
+/** Seal a payload to a runner's public key (used by the responder). */
+export function sealToRunner(runnerPublicKeyB64, payload, binding) {
+  const runnerKey = importPublicKey(runnerPublicKeyB64);
+  if (runnerKey.asymmetricKeyType !== 'x25519') throw new Error('Runner key is not X25519');
+  const ephemeral = crypto.generateKeyPairSync('x25519');
+  const shared = crypto.diffieHellman({ privateKey: ephemeral.privateKey, publicKey: runnerKey });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', handshakeAesKey(shared, binding), iv);
+  cipher.setAAD(Buffer.from(binding));
+  const ct = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final(), cipher.getAuthTag()]);
+  return { epk: exportPublicKey(ephemeral.publicKey), iv: iv.toString('base64'), ct: ct.toString('base64') };
+}
+
+/** Open a sealed payload with the runner's private key. */
+export function openOnRunner(privateKey, sealed, binding) {
+  const shared = crypto.diffieHellman({ privateKey, publicKey: importPublicKey(sealed.epk) });
+  const data = Buffer.from(sealed.ct, 'base64');
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    handshakeAesKey(shared, binding),
+    Buffer.from(sealed.iv, 'base64'),
+  );
+  decipher.setAAD(Buffer.from(binding));
+  decipher.setAuthTag(data.subarray(data.length - 16));
+  const plain = Buffer.concat([decipher.update(data.subarray(0, data.length - 16)), decipher.final()]);
+  return JSON.parse(plain.toString('utf8'));
+}
+
+export function requestMarker(binding) {
+  return `<!-- cadre-handshake-request ${binding} -->`;
+}
+
+export function replyMarker(binding, sealed) {
+  return `<!-- cadre-handshake-reply ${binding} epk=${sealed.epk} iv=${sealed.iv} ct=${sealed.ct} -->`;
+}
+
+export function parseReply(body, binding) {
+  const prefix = `<!-- cadre-handshake-reply ${binding} `;
+  const start = body.indexOf(prefix);
+  if (start < 0) return null;
+  const rest = body.slice(start + prefix.length, body.indexOf('-->', start));
+  const fields = Object.fromEntries(
+    rest
+      .trim()
+      .split(/\s+/)
+      .map((pair) => [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)]),
+  );
+  return fields.epk && fields.iv && fields.ct ? fields : null;
+}
+
+export function parseRequest(body) {
+  const match = body.match(
+    /<!-- cadre-handshake-request (run=\d+ attempt=\d+ job=[a-z]+) -->[\s\S]*?`([A-Za-z0-9+/=]+)`/,
+  );
+  return match ? { binding: match[1], publicKey: match[2] } : null;
+}
+
+async function githubRequest(method, apiPath, body) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+  };
+  if (body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(`https://api.github.com${apiPath}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`GitHub ${method} ${apiPath} answered HTTP ${res.status}`);
+  return res.status === 204 ? null : res.json();
+}
+
+function validLicense(license) {
+  return (
+    license &&
+    typeof license.key === 'string' &&
+    /^[A-Za-z0-9-]{8,80}$/.test(license.key) &&
+    typeof license.email === 'string' &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(license.email)
+  );
+}
+
+export function activationLink(license) {
+  const url = new URL('cadre://activate');
+  url.searchParams.set('key', license.key);
+  url.searchParams.set('email', license.email);
+  return url.href;
+}
+
+/** Tell the runner to hide every form of the values before anything else runs. */
+function maskLicense(license) {
+  const forms = new Set([
+    license.key,
+    license.email,
+    license.email.toLowerCase(),
+    encodeURIComponent(license.email),
+    encodeURIComponent(license.email.toLowerCase()),
+    activationLink(license),
+  ]);
+  for (const form of forms) process.stdout.write(`::add-mask::${form}\n`);
+}
+
+async function receiveByHandshake(issue, job, timeoutMs) {
+  const repo = process.env.GITHUB_REPOSITORY;
+  const binding = handshakeBinding(process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT ?? '1', job);
+  const pair = crypto.generateKeyPairSync('x25519');
+  const request = await githubRequest('POST', `/repos/${repo}/issues/${issue}/comments`, {
+    body: [
+      requestMarker(binding),
+      `Automated: the Cadre install test (${binding}) is waiting for its test license.`,
+      `Single-use public key (X25519): \`${exportPublicKey(pair.publicKey)}\``,
+      '',
+      'Only this runner holds the private key. This comment is deleted when the license arrives.',
+    ].join('\n'),
+  });
+  console.error(`Handshake: posted a public key on issue #${issue}; waiting up to ${timeoutMs / 60000} min.`);
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      await sleep(5000);
+      const comments = await githubRequest(
+        'GET',
+        `/repos/${repo}/issues/${issue}/comments?per_page=100&since=${encodeURIComponent(request.created_at)}`,
+      );
+      for (const comment of comments) {
+        if (comment.id === request.id || !TRUSTED_ASSOCIATIONS.has(comment.author_association)) continue;
+        const sealed = parseReply(comment.body ?? '', binding);
+        if (!sealed) continue;
+        const license = openOnRunner(pair.privateKey, sealed, binding);
+        if (!validLicense(license)) throw new Error('Handshake reply decrypted to an invalid license');
+        maskLicense(license);
+        await githubRequest('DELETE', `/repos/${repo}/issues/comments/${comment.id}`).catch(() =>
+          console.error('Handshake: could not delete the reply comment (harmless: it is useless without this runner).'),
+        );
+        console.error(`Handshake: license received from ${comment.user?.login} and decrypted on the runner.`);
+        return license;
+      }
+    }
+    throw new Error(`No handshake reply within ${timeoutMs / 60000} min`);
+  } finally {
+    await githubRequest('DELETE', `/repos/${repo}/issues/comments/${request.id}`).catch(() => {});
+  }
+}
+
+function writeOutput(pairs) {
+  const file = process.env.GITHUB_OUTPUT;
+  const text = Object.entries(pairs)
+    .map(([key, value]) => `${key}=${value}\n`)
+    .join('');
+  if (file) fs.appendFileSync(file, text);
+  else process.stderr.write(text);
+}
+
+async function prepareLicense(args) {
+  const out = need(args, 'out');
+  const job = need(args, 'job');
+  if (process.env.WANT_ACTIVATION !== 'true') {
+    writeOutput({ enabled: false, source: 'not requested' });
+    return;
+  }
+  let license = null;
+  let source = '';
+  if (process.env.KEY && process.env.EMAIL) {
+    license = { key: process.env.KEY.trim(), email: process.env.EMAIL.trim() };
+    if (!validLicense(license)) throw new Error('The CADRE_TEST_LICENSE_* secrets do not look like a key and an email');
+    maskLicense(license);
+    source = 'repository secrets';
+  } else if (process.env.HANDSHAKE_ISSUE) {
+    license = await receiveByHandshake(
+      process.env.HANDSHAKE_ISSUE,
+      job,
+      Number(args.timeout ?? 900) * 1000,
+    );
+    source = 'encrypted handshake';
+  }
+  if (!license) {
+    process.stdout.write(
+      '::notice::Activation skipped: add the CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL repository secrets, or run with a handshake issue.\n',
+    );
+    writeOutput({ enabled: false, source: 'none' });
+    return;
+  }
+  await fsp.writeFile(out, JSON.stringify(license), { mode: 0o600 });
+  writeOutput({ enabled: true, source });
+}
+
+async function deepLink(args) {
+  const license = JSON.parse(await fsp.readFile(need(args, 'file'), 'utf8'));
+  if (!validLicense(license)) throw new Error('License file is invalid');
+  process.stdout.write(activationLink(license));
+}
+
+// ---------------------------------------------------------------------------
 
 const commands = {
+  'prepare-license': prepareLicense,
+  'deep-link': deepLink,
   'resolve-download': resolveDownload,
   'match-release': matchRelease,
   'release-asset': releaseAsset,

@@ -6,9 +6,11 @@ name: Cadre install and activation test
 # license through the purchase email's cadre://activate deep link, checks the
 # app reports Pro, and frees the device slot again.
 #
-# Standard runners are free in this public repository. Activation needs the
-# CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL repository secrets;
-# without them the activation steps are skipped with a notice.
+# Standard runners are free in this public repository. Activation takes the
+# test license from the CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL
+# repository secrets, or, for a manual run with a handshake issue, from an
+# encrypted handshake that stores nothing in GitHub (see
+# .github/install-test/README.md). Without either, activation is skipped.
 # Logs are public: the key and email are masked and never printed.
 
 on:
@@ -23,6 +25,10 @@ on:
         type: choice
         options: [both, macos, windows]
         default: both
+      handshake_issue:
+        description: Issue number for an encrypted license handshake, when the secrets are not set
+        type: string
+        default: ""
   release:
     types: [published]
   pull_request:
@@ -43,6 +49,7 @@ env:
   GITHUB_TOKEN: ${{ github.token }}
   RELEASE_TAG: ${{ github.event.release.tag_name }}
   WANT_ACTIVATION: ${{ github.event_name != 'workflow_dispatch' || inputs.activate }}
+  HANDSHAKE_ISSUE: ${{ inputs.handshake_issue }}
 
 jobs:
   macos:
@@ -51,7 +58,10 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.platforms != 'windows') &&
       (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v'))
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      issues: write
     # One job at a time holds a device slot of the test license.
     concurrency:
       group: cadre-test-license-seat
@@ -72,19 +82,7 @@ jobs:
         env:
           KEY: ${{ secrets.CADRE_TEST_LICENSE_KEY }}
           EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
-        run: |
-          if [ "$WANT_ACTIVATION" = "true" ] && [ -n "$KEY" ] && [ -n "$EMAIL" ]; then
-            link=$(node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' "$KEY" "$EMAIL")
-            echo "::add-mask::$link"
-            echo "::add-mask::$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$EMAIL")"
-            echo "::add-mask::$(printf '%s' "$EMAIL" | tr '[:upper:]' '[:lower:]')"
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            if [ "$WANT_ACTIVATION" = "true" ]; then
-              echo "::notice::Activation skipped: add the CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL repository secrets to test it."
-            fi
-          fi
+        run: node "$PROBE" prepare-license --out "$RUNNER_TEMP/license.json" --job macos
 
       - name: Find the Mac download
         id: download
@@ -165,11 +163,8 @@ jobs:
       - name: Activate through the cadre://activate link
         id: activate
         if: steps.license.outputs.enabled == 'true' && steps.launch.outcome == 'success'
-        env:
-          KEY: ${{ secrets.CADRE_TEST_LICENSE_KEY }}
-          EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
         run: |
-          link=$(node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' "$KEY" "$EMAIL")
+          link=$(node "$PROBE" deep-link --file "$RUNNER_TEMP/license.json")
           open "$link"
           node "$PROBE" wait-license --info "$AGENT_INFO" --expect active --timeout 150 >> "$GITHUB_OUTPUT"
 
@@ -191,9 +186,11 @@ jobs:
           screencapture -x "$RUNNER_TEMP/screenshots/mac-2-desktop-end.png" || echo "screencapture failed"
           node "$PROBE" cdp-screens --port 9222 --dir "$RUNNER_TEMP/screenshots" --label mac-2-end || true
 
-      - name: Quit Cadre
-        if: always() && steps.install.outcome == 'success'
-        run: osascript -e 'quit app "Cadre"' || pkill -x Cadre || true
+      - name: Quit Cadre and drop the license file
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/license.json"
+          osascript -e 'quit app "Cadre"' 2>/dev/null || pkill -x Cadre || true
 
       - name: Upload screenshots
         if: always()
@@ -214,6 +211,7 @@ jobs:
           SHA: ${{ steps.match.outputs.sha256 }}
           PLAN: ${{ steps.activate.outputs.plan }}
           EXPIRES: ${{ steps.activate.outputs.expires_at }}
+          LICENSE_SOURCE: ${{ steps.license.outputs.source }}
           R_MATCH: ${{ steps.match.outcome }}
           R_DMG: ${{ steps.dmg.outcome }}
           R_INSTALL: ${{ steps.install.outcome }}
@@ -233,7 +231,7 @@ jobs:
             echo "| Disk image signed, notarized, accepted by Gatekeeper | $(mark "$R_DMG") |"
             echo "| Installed app signed, notarized, accepted by Gatekeeper | $(mark "$R_INSTALL") |"
             echo "| App opens, Agent API answers, main window up | $(mark "$R_LAUNCH") |"
-            echo "| Activation through cadre://activate (plan: ${PLAN:-n/a}, renews: ${EXPIRES:-n/a}) | $(mark "$R_ACTIVATE") |"
+            echo "| Activation through cadre://activate (license from ${LICENSE_SOURCE:-none}; plan: ${PLAN:-n/a}, renews: ${EXPIRES:-n/a}) | $(mark "$R_ACTIVATE") |"
             echo "| Device slot freed | $(mark "$R_DEACTIVATE") |"
             echo ""
             [ -n "$SHA" ] && echo "SHA-256: \`$SHA\`"
@@ -245,7 +243,10 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.platforms != 'macos') &&
       (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'windows-v'))
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      issues: write
     concurrency:
       group: cadre-test-license-seat
       cancel-in-progress: false
@@ -270,18 +271,7 @@ jobs:
           EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:WANT_ACTIVATION -eq 'true' -and $env:KEY -and $env:EMAIL) {
-            $link = node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' $env:KEY $env:EMAIL
-            Write-Output "::add-mask::$link"
-            Write-Output "::add-mask::$([uri]::EscapeDataString($env:EMAIL))"
-            Write-Output "::add-mask::$($env:EMAIL.ToLowerInvariant())"
-            "enabled=true" >> $env:GITHUB_OUTPUT
-          } else {
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            if ($env:WANT_ACTIVATION -eq 'true') {
-              Write-Output "::notice::Activation skipped: add the CADRE_TEST_LICENSE_KEY and CADRE_TEST_LICENSE_EMAIL repository secrets to test it."
-            }
-          }
+          node $env:PROBE prepare-license --out (Join-Path $env:RUNNER_TEMP 'license.json') --job windows
 
       - name: Find the Windows download
         id: download
@@ -368,12 +358,9 @@ jobs:
       - name: Activate through the cadre://activate link
         id: activate
         if: steps.license.outputs.enabled == 'true' && steps.launch.outcome == 'success'
-        env:
-          KEY: ${{ secrets.CADRE_TEST_LICENSE_KEY }}
-          EMAIL: ${{ secrets.CADRE_TEST_LICENSE_EMAIL }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $link = node -e 'const u = new URL("cadre://activate"); u.searchParams.set("key", process.argv[1]); u.searchParams.set("email", process.argv[2]); process.stdout.write(u.href)' $env:KEY $env:EMAIL
+          $link = node $env:PROBE deep-link --file (Join-Path $env:RUNNER_TEMP 'license.json')
           Start-Process $link
           node $env:PROBE wait-license --info $env:AGENT_INFO --expect active --timeout 150 >> $env:GITHUB_OUTPUT
 
@@ -397,9 +384,10 @@ jobs:
           node $env:PROBE cdp-screens --port 9222 --dir $dir --label windows-2-end
           exit 0
 
-      - name: Quit Cadre
-        if: always() && steps.install.outcome == 'success'
+      - name: Quit Cadre and drop the license file
+        if: always()
         run: |
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'license.json') -ErrorAction SilentlyContinue
           Get-Process -Name Cadre -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           exit 0
 
@@ -423,6 +411,7 @@ jobs:
           AUTHENTICODE: ${{ steps.match.outputs.authenticode }}
           PLAN: ${{ steps.activate.outputs.plan }}
           EXPIRES: ${{ steps.activate.outputs.expires_at }}
+          LICENSE_SOURCE: ${{ steps.license.outputs.source }}
           R_MATCH: ${{ steps.match.outcome }}
           R_INSTALL: ${{ steps.install.outcome }}
           R_LAUNCH: ${{ steps.launch.outcome }}
@@ -437,7 +426,7 @@ jobs:
             "| Download is published release $env:TAG (latest: $env:LATEST); Authenticode: $env:AUTHENTICODE | $(Mark $env:R_MATCH) |",
             "| Silent install, cadre:// link registered | $(Mark $env:R_INSTALL) |",
             "| App opens, Agent API answers, main window up | $(Mark $env:R_LAUNCH) |",
-            "| Activation through cadre://activate (plan: $env:PLAN, renews: $env:EXPIRES) | $(Mark $env:R_ACTIVATE) |",
+            "| Activation through cadre://activate (license from $env:LICENSE_SOURCE; plan: $env:PLAN, renews: $env:EXPIRES) | $(Mark $env:R_ACTIVATE) |",
             "| Device slot freed | $(Mark $env:R_DEACTIVATE) |", ''
           )
           if ($env:SHA) { $lines += "SHA-256: ``$env:SHA``" }
