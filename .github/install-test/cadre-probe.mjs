@@ -674,6 +674,46 @@ async function prepareLicense(args) {
   writeOutput({ enabled: true, source });
 }
 
+/**
+ * Ask the license server about the key with /licenses/validate, the
+ * idempotent route: it never takes or frees a device slot. Prints only the
+ * verdict, the error text and the dates, never the customer email.
+ */
+async function licenseCheck(args) {
+  const license = JSON.parse(await fsp.readFile(need(args, 'file'), 'utf8'));
+  if (!validLicense(license)) throw new Error('License file is invalid');
+  const api = need(args, 'api').replace(/\/$/, '');
+  const res = await fetch(`${api}/licenses/validate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams({ license_key: license.key, instance_id: '' }).toString(),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const body = await res.json().catch(() => ({}));
+  const verdict = {
+    http: res.status,
+    valid: body.valid === true,
+    error: typeof body.error === 'string' ? body.error : null,
+    code: typeof body.code === 'string' ? body.code : null,
+    status: body.license_key?.status ?? null,
+    expires_at: body.license_key?.expires_at ?? null,
+  };
+  console.error(`License server (validate): ${JSON.stringify(verdict)}`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    fs.appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `License server answer for the test key (validate, no device slot used): \`${JSON.stringify(verdict)}\`\n\n`,
+    );
+  }
+  writeOutput({ server_valid: verdict.valid, server_error: verdict.error ?? '' });
+  if (args.expect === 'refused' && verdict.valid) {
+    throw new Error('The license server still accepts this key, but it should refuse it');
+  }
+  if (args.expect === 'active' && !verdict.valid) {
+    throw new Error(`The license server refuses this key: ${verdict.error ?? 'no reason given'}`);
+  }
+}
+
 async function deepLink(args) {
   const license = JSON.parse(await fsp.readFile(need(args, 'file'), 'utf8'));
   if (!validLicense(license)) throw new Error('License file is invalid');
@@ -685,6 +725,7 @@ async function deepLink(args) {
 const commands = {
   'prepare-license': prepareLicense,
   'deep-link': deepLink,
+  'license-check': licenseCheck,
   'resolve-download': resolveDownload,
   'match-release': matchRelease,
   'release-asset': releaseAsset,

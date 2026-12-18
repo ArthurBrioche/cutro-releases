@@ -29,6 +29,11 @@ on:
         description: Issue number for an encrypted license handshake, when the secrets are not set
         type: string
         default: ""
+      expect_license:
+        description: What the test key should do (refused checks that a refunded or cancelled key no longer unlocks Pro)
+        type: choice
+        options: [active, refused]
+        default: active
   release:
     types: [published]
   pull_request:
@@ -50,6 +55,8 @@ env:
   RELEASE_TAG: ${{ github.event.release.tag_name }}
   WANT_ACTIVATION: ${{ github.event_name != 'workflow_dispatch' || inputs.activate }}
   HANDSHAKE_ISSUE: ${{ inputs.handshake_issue }}
+  EXPECT_LICENSE: ${{ inputs.expect_license || 'active' }}
+  LICENSE_API: https://cutro-license-proxy.onrender.com/v1
 
 jobs:
   macos:
@@ -166,7 +173,18 @@ jobs:
         run: |
           link=$(node "$PROBE" deep-link --file "$RUNNER_TEMP/license.json")
           open "$link"
-          node "$PROBE" wait-license --info "$AGENT_INFO" --expect active --timeout 150 >> "$GITHUB_OUTPUT"
+          if [ "$EXPECT_LICENSE" = "refused" ]; then
+            # Give the app time to ask the server, then prove it stayed free.
+            sleep 60
+            node "$PROBE" wait-license --info "$AGENT_INFO" --expect free --timeout 5 >> "$GITHUB_OUTPUT"
+            node "$PROBE" license-check --file "$RUNNER_TEMP/license.json" --api "$LICENSE_API" --expect refused
+          else
+            node "$PROBE" wait-license --info "$AGENT_INFO" --expect active --timeout 150 >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ask the license server about a failed activation
+        if: failure() && steps.activate.outcome == 'failure' && env.EXPECT_LICENSE == 'active'
+        run: node "$PROBE" license-check --file "$RUNNER_TEMP/license.json" --api "$LICENSE_API" || true
 
       - name: Free the device slot
         id: deactivate
@@ -231,7 +249,7 @@ jobs:
             echo "| Disk image signed, notarized, accepted by Gatekeeper | $(mark "$R_DMG") |"
             echo "| Installed app signed, notarized, accepted by Gatekeeper | $(mark "$R_INSTALL") |"
             echo "| App opens, Agent API answers, main window up | $(mark "$R_LAUNCH") |"
-            echo "| Activation through cadre://activate (license from ${LICENSE_SOURCE:-none}; plan: ${PLAN:-n/a}, renews: ${EXPIRES:-n/a}) | $(mark "$R_ACTIVATE") |"
+            echo "| Activation through cadre://activate, expected ${EXPECT_LICENSE} (license from ${LICENSE_SOURCE:-none}; plan: ${PLAN:-n/a}, renews: ${EXPIRES:-n/a}) | $(mark "$R_ACTIVATE") |"
             echo "| Device slot freed | $(mark "$R_DEACTIVATE") |"
             echo ""
             [ -n "$SHA" ] && echo "SHA-256: \`$SHA\`"
@@ -360,9 +378,23 @@ jobs:
         if: steps.license.outputs.enabled == 'true' && steps.launch.outcome == 'success'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $link = node $env:PROBE deep-link --file (Join-Path $env:RUNNER_TEMP 'license.json')
+          $license = Join-Path $env:RUNNER_TEMP 'license.json'
+          $link = node $env:PROBE deep-link --file $license
           Start-Process $link
-          node $env:PROBE wait-license --info $env:AGENT_INFO --expect active --timeout 150 >> $env:GITHUB_OUTPUT
+          if ($env:EXPECT_LICENSE -eq 'refused') {
+            # Give the app time to ask the server, then prove it stayed free.
+            Start-Sleep -Seconds 60
+            node $env:PROBE wait-license --info $env:AGENT_INFO --expect free --timeout 5 >> $env:GITHUB_OUTPUT
+            node $env:PROBE license-check --file $license --api $env:LICENSE_API --expect refused
+          } else {
+            node $env:PROBE wait-license --info $env:AGENT_INFO --expect active --timeout 150 >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Ask the license server about a failed activation
+        if: failure() && steps.activate.outcome == 'failure' && env.EXPECT_LICENSE == 'active'
+        run: |
+          node $env:PROBE license-check --file (Join-Path $env:RUNNER_TEMP 'license.json') --api $env:LICENSE_API
+          exit 0
 
       - name: Free the device slot
         id: deactivate
@@ -426,7 +458,7 @@ jobs:
             "| Download is published release $env:TAG (latest: $env:LATEST); Authenticode: $env:AUTHENTICODE | $(Mark $env:R_MATCH) |",
             "| Silent install, cadre:// link registered | $(Mark $env:R_INSTALL) |",
             "| App opens, Agent API answers, main window up | $(Mark $env:R_LAUNCH) |",
-            "| Activation through cadre://activate (license from $env:LICENSE_SOURCE; plan: $env:PLAN, renews: $env:EXPIRES) | $(Mark $env:R_ACTIVATE) |",
+            "| Activation through cadre://activate, expected $env:EXPECT_LICENSE (license from $env:LICENSE_SOURCE; plan: $env:PLAN, renews: $env:EXPIRES) | $(Mark $env:R_ACTIVATE) |",
             "| Device slot freed | $(Mark $env:R_DEACTIVATE) |", ''
           )
           if ($env:SHA) { $lines += "SHA-256: ``$env:SHA``" }
