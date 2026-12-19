@@ -1,0 +1,274 @@
+name: Publish a Windows release
+
+# Publishes an unsigned Cadre for Windows installer that was built and checked
+# by the "Windows unsigned release build" workflow of the private application
+# repository.
+#
+# What it accepts: only a successful run of that workflow on the release
+# branch, only if the installer it kept has the SHA-256 the caller names, and
+# only with the acceptance record of that same installer: the proof that it
+# was installed and opened on a clean runner. So the published bytes are the
+# bytes that were built and installed there, and nothing else can be published
+# by mistake.
+#
+# What it does: creates the release `windows-v<version>` here with the
+# installer, the SBOM, the verification report and the acceptance record. It
+# is never marked "latest": the Mac app reads its update feed from the latest
+# release.
+#
+# It does not change cadre.cam. The download button moves when the site's
+# `windows-release.json` is updated.
+#
+# Needs one repository secret, CADRE_BUILD_ARTIFACTS_TOKEN: a fine-grained
+# token with read-only access to Actions on the application repository. It is
+# used for one thing, to fetch the build's artifacts. Logs here are public; the
+# token is masked and never printed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run id of the "Windows unsigned release build" run to publish
+        type: string
+        required: true
+      version:
+        description: Version, for example 1.1.4
+        type: string
+        required: true
+      installer_sha256:
+        description: SHA-256 of the installer, from that run's summary
+        type: string
+        required: true
+      acceptance_run_id:
+        description: Run id that installed this installer, if it is not the build run itself
+        type: string
+        required: false
+        default: ''
+      allow_unconfirmed_recording:
+        description: Publish although the screen recording check on the runner did not pass (read its result first)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-windows-release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPOSITORY: ArthurBrioche/cadre-windows
+  SOURCE_BRANCH: codex/windows-completion-local
+  SOURCE_WORKFLOW: .github/workflows/windows-release.yml
+
+jobs:
+  publish:
+    name: Verify the build and publish it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      ACCEPTANCE_RUN_ID: ${{ inputs.acceptance_run_id || inputs.run_id }}
+      VERSION: ${{ inputs.version }}
+      EXPECTED_SHA256: ${{ inputs.installer_sha256 }}
+      ALLOW_UNCONFIRMED_RECORDING: ${{ inputs.allow_unconfirmed_recording }}
+    steps:
+      - name: Check out the release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the request
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "::error::run_id must be a number."; exit 1; }
+          [[ "$ACCEPTANCE_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "::error::acceptance_run_id must be a number."; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like 1.1.4."; exit 1; }
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::installer_sha256 must be 64 lowercase hex characters."; exit 1; }
+          test -s ".github/windows-release/$VERSION.md" || { echo "::error::No release notes at .github/windows-release/$VERSION.md."; exit 1; }
+
+      - name: Refuse to replace a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "windows-v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::windows-v$VERSION already exists. A published installer is never replaced; use a new version."
+            exit 1
+          fi
+
+      # Both runs must be the release workflow, finished and green, on the
+      # release branch. A pull-request rehearsal builds the same way but from
+      # code nobody merged, so it is refused by its event.
+      - name: Check that the runs are successful release-branch runs
+        id: run
+        env:
+          GH_TOKEN: ${{ secrets.CADRE_BUILD_ARTIFACTS_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo "::error::The CADRE_BUILD_ARTIFACTS_TOKEN secret is not set."; exit 1; }
+          check_run() {
+            local id="$1" file="$RUNNER_TEMP/run-$1.json"
+            gh api "repos/$SOURCE_REPOSITORY/actions/runs/$id" > "$file"
+            field() { jq -r "$1" "$file"; }
+            [ "$(field .path)" = "$SOURCE_WORKFLOW" ] || { echo "::error::Run $id is not the Windows release build."; exit 1; }
+            [ "$(field .status)" = "completed" ] && [ "$(field .conclusion)" = "success" ] || { echo "::error::Run $id did not succeed."; exit 1; }
+            [ "$(field .head_branch)" = "$SOURCE_BRANCH" ] || { echo "::error::Run $id is not on the release branch."; exit 1; }
+            case "$(field .event)" in push|workflow_dispatch) ;; *) echo "::error::Run $id is a rehearsal, not a release run."; exit 1 ;; esac
+            [[ "$(field .head_sha)" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Run $id has no usable source commit."; exit 1; }
+          }
+          check_run "$RUN_ID"
+          if [ "$ACCEPTANCE_RUN_ID" != "$RUN_ID" ]; then check_run "$ACCEPTANCE_RUN_ID"; fi
+          echo "commit=$(jq -r .head_sha "$RUNNER_TEMP/run-$RUN_ID.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the installer and its acceptance record
+        env:
+          GH_TOKEN: ${{ secrets.CADRE_BUILD_ARTIFACTS_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --repo "$SOURCE_REPOSITORY" --name "cadre-windows-unsigned-$VERSION" --dir release
+          gh run download "$ACCEPTANCE_RUN_ID" --repo "$SOURCE_REPOSITORY" --name "cadre-windows-acceptance-$VERSION" --dir acceptance
+          ls -l release acceptance
+
+      - name: Verify the installer against the request and its own report
+        id: verify
+        run: |
+          set -euo pipefail
+          installer="release/Cadre-$VERSION-windows-x64.exe"
+          sbom="release/Cadre-$VERSION-windows-x64.cdx.json"
+          report="release/release-verification.json"
+          for file in "$installer" "$sbom" "$report"; do
+            test -s "$file" || { echo "::error::Missing $file in the artifact."; exit 1; }
+          done
+          [ "$(find release -type f | wc -l)" -eq 3 ] || { echo "::error::The artifact holds unexpected files."; exit 1; }
+          actual="$(sha256sum "$installer" | cut -d' ' -f1)"
+          [ "$actual" = "$EXPECTED_SHA256" ] || { echo "::error::Installer SHA-256 is $actual, not the requested value."; exit 1; }
+          bytes="$(stat -c %s "$installer")"
+          sha512="$(openssl dgst -sha512 -binary "$installer" | base64 -w0)"
+          jq -e --arg version "$VERSION" --arg sha512 "$sha512" --argjson bytes "$bytes" --arg sha256 "$actual" --arg name "Cadre-$VERSION-windows-x64.exe" '
+            .passed == true and .version == $version and .distribution == "unsigned" and .updateMode == "manual"
+            and .installerBytes == $bytes and .installerSha512 == $sha512
+            and any(.signatures[]; .file == $name and .sha256 == $sha256 and .status == "NotSigned")
+          ' "$report" >/dev/null || { echo "::error::release-verification.json does not describe this installer."; exit 1; }
+          {
+            echo "bytes=$bytes"
+            echo "sha256=$actual"
+            echo "sha512=$sha512"
+            echo "sbom_bytes=$(stat -c %s "$sbom")"
+            echo "sbom_sha256=$(sha256sum "$sbom" | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+
+      # The acceptance record must be about THIS installer (same SHA-256, same
+      # build run) and must say that every required check passed. The screen
+      # recording check is not one of the required ones, because a hosted
+      # runner cannot always record; if it did not pass, publication stops
+      # here until a person has read why and asks again with
+      # allow_unconfirmed_recording.
+      - name: Verify the acceptance record and add it to the public report
+        id: acceptance
+        env:
+          COMMIT: ${{ steps.run.outputs.commit }}
+          SHA256: ${{ steps.verify.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          evidence="acceptance/acceptance-evidence.json"
+          test -s "$evidence" || { echo "::error::The acceptance artifact has no acceptance-evidence.json."; exit 1; }
+          jq -e --arg version "$VERSION" --arg sha256 "$SHA256" --arg name "Cadre-$VERSION-windows-x64.exe" \
+                --arg repository "$SOURCE_REPOSITORY" --arg run "$ACCEPTANCE_RUN_ID" --arg build "$RUN_ID" '
+            .schemaVersion == 1 and .version == $version
+            and .installer.file == $name and .installer.sha256 == $sha256
+            and .installedApplicationPassed == true
+            and .aggregate.requiredChecks >= 4 and .aggregate.requiredFailed == 0
+            and all(.acceptance[] | select(.required); .passed == true)
+            and (.workflowRun.repository | ascii_downcase) == ($repository | ascii_downcase)
+            and .workflowRun.runId == $run and .workflowRun.installerRunId == $build
+            and (.installedTarget.asarSha256 | test("^[0-9a-f]{64}$"))
+            and (.limitations | length) > 0
+          ' "$evidence" >/dev/null || { echo "::error::The acceptance record does not accept this installer."; exit 1; }
+          recording="$(jq -r .aggregate.screenRecording "$evidence")"
+          echo "Screen recording check on the runner: $recording"
+          if [ "$recording" != "success" ] && [ "$ALLOW_UNCONFIRMED_RECORDING" != "true" ]; then
+            jq '.acceptance[] | select(.check == "screenRecording")' "$evidence"
+            echo "::error::The screen recording check did not pass ($recording). Read its result above; publish with allow_unconfirmed_recording only if the cause is the runner."
+            exit 1
+          fi
+          evidence_sha="$(sha256sum "$evidence" | cut -d' ' -f1)"
+          mkdir -p publish
+          cp "release/Cadre-$VERSION-windows-x64.exe" "release/Cadre-$VERSION-windows-x64.cdx.json" publish/
+          cp "$evidence" publish/acceptance-evidence.json
+          jq --slurpfile evidence "$evidence" --arg commit "$COMMIT" --arg evidenceSha "$evidence_sha" '
+            $evidence[0] as $e
+            | . + {
+                sourceCommit: $commit,
+                applicationAsarSha256: $e.installedTarget.asarSha256,
+                acceptance: {
+                  verifiedAt: $e.verifiedAt,
+                  installedApplicationPassed: true,
+                  installerSha256: $e.installer.sha256,
+                  evidenceSha256: $evidenceSha,
+                  operatingSystem: $e.installedTarget.operatingSystem,
+                  scope: ("Silent installation, start, Agent API state and first screen of this exact installer on a clean GitHub-hosted Windows runner. Screen recording check on that runner: " + $e.aggregate.screenRecording + "."),
+                  screenRecording: $e.aggregate.screenRecording,
+                  fullyProductionAccepted: false,
+                  limitations: $e.limitations
+                }
+              }
+          ' release/release-verification.json > publish/release-verification.json
+          {
+            echo "evidence_sha256=$evidence_sha"
+            echo "recording=$recording"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write the release notes
+        env:
+          COMMIT: ${{ steps.run.outputs.commit }}
+          BYTES: ${{ steps.verify.outputs.bytes }}
+          SHA256: ${{ steps.verify.outputs.sha256 }}
+          SHA512: ${{ steps.verify.outputs.sha512 }}
+          SBOM_BYTES: ${{ steps.verify.outputs.sbom_bytes }}
+          SBOM_SHA256: ${{ steps.verify.outputs.sbom_sha256 }}
+        run: |
+          set -euo pipefail
+          evidence="publish/acceptance-evidence.json"
+          {
+            cat ".github/windows-release/$VERSION.md"
+            printf '\n## Verified artifact\n\n'
+            printf '| Artifact | Bytes | SHA-256 |\n| --- | ---: | --- |\n'
+            printf '| `Cadre-%s-windows-x64.exe` | %s | `%s` |\n' "$VERSION" "$BYTES" "$SHA256"
+            printf '| `Cadre-%s-windows-x64.cdx.json` | %s | `%s` |\n' "$VERSION" "$SBOM_BYTES" "$SBOM_SHA256"
+            printf '\nInstaller SHA-512 (base64):\n\n`%s`\n' "$SHA512"
+            printf '\n## Acceptance evidence\n\n'
+            printf 'This exact installer was installed and opened on a clean GitHub-hosted runner (%s). ' "$(jq -r .installedTarget.operatingSystem "$evidence")"
+            printf 'The full record is in `acceptance-evidence.json`.\n\n'
+            jq -r '.acceptance[] | "- " + (if .passed == true then "Passed" elif .passed == false then "Did not pass" else "Not run" end)
+              + (if .required then "" else " (reported, not required)" end) + ": " + .scope + "."' "$evidence"
+            printf '\n## Important limitations\n\n'
+            jq -r '.limitations[] | "- " + .' "$evidence"
+            printf '\n## Source and provenance\n\n'
+            printf -- '- Repository: `https://github.com/%s` (private)\n' "$SOURCE_REPOSITORY"
+            printf -- '- Commit: `%s`\n' "$COMMIT"
+            printf -- '- Built by: the "Windows unsigned release build" workflow, run `%s`, on a GitHub-hosted `windows-2022` runner\n' "$RUN_ID"
+            printf -- '- License/build mode: live-license inputs, non-stub build, manual updates\n'
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "windows-v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Cadre $VERSION for Windows" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest=false \
+            "publish/Cadre-$VERSION-windows-x64.exe" \
+            "publish/Cadre-$VERSION-windows-x64.cdx.json" \
+            "publish/release-verification.json" \
+            "publish/acceptance-evidence.json"
+          gh release view "windows-v$VERSION" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets \
+            --jq '{url, isDraft, isPrerelease, assets: [.assets[] | {name, size}]}'
