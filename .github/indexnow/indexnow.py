@@ -26,7 +26,7 @@ MAX_URLS_PER_SUBMISSION = 10_000
 # Deployment contract: update this only after the matching canonical sitemap is
 # live. A cache miss fails closed when the observed count does not match.
 # 35 URLs as of the 2026-12-17 sitemap (website/sitemap.xml in the private repo).
-EXPECTED_SITEMAP_URL_COUNT = 35
+EXPECTED_SITEMAP_URL_COUNT = 36
 
 SOURCE_FINGERPRINT_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
 COMMIT_PATTERN = re.compile(r"^[a-f0-9]{40}$")
