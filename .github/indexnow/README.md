@@ -5,7 +5,11 @@ Cadre sitemap submissions. The private application repository remains the
 source of the deploy marker and site; this automation only observes public
 deployment evidence and never changes production.
 
-On each hourly or manual run, the workflow:
+The hourly schedule is off since 2 January 2027, so the workflow submits only
+when someone starts it by hand. To turn the schedule on again, uncomment
+`schedule:` in `.github/workflows/indexnow-deploy-fallback.yml`.
+
+On each manual run (and each hourly run, when the schedule is on), the workflow:
 
 1. reads only `https://cadre.cam/.well-known/cadre-deploy.json` to discover and
    validate the live SHA-256 source fingerprint and 40-character commit;
@@ -35,8 +39,8 @@ python3 -m unittest discover -s .github/indexnow -p 'test_*.py' -v
 ```
 
 GitHub can automatically disable scheduled workflows in public repositories
-after 60 days without repository activity. Maintainers should treat the hourly
-schedule as a fallback, keep the repository active, and re-enable the workflow
-from the Actions page if GitHub reports that it has been disabled. Manual
+after 60 days without repository activity. When the schedule is on, maintainers
+should treat it as a fallback, keep the repository active, and re-enable the
+workflow from the Actions page if GitHub reports that it has been disabled. Manual
 `workflow_dispatch` runs remain available after the workflow reaches the
 default branch.
