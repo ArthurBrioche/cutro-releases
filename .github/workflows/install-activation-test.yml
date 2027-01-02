@@ -42,8 +42,9 @@ on:
     paths:
       - ".github/install-test/**"
       - ".github/workflows/install-activation-test.yml"
-  schedule:
-    - cron: "23 6 * * 1"
+  # Scheduled runs are off since 2 Jan 2027. To turn them on again, uncomment:
+  # schedule:
+  #   - cron: "23 6 * * 1"
 
 permissions:
   contents: read

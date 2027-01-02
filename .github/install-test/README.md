@@ -45,9 +45,10 @@ activation and after the slot is freed, because this repository's logs and
 artifacts are public. The key and email are masked and never printed.
 
 Run it from the Actions tab ("Cadre install and activation test" → Run
-workflow). It also runs on every published release, on pull requests that
-change it, and on Mondays at 06:23 UTC. Standard runners cost nothing in a
-public repository.
+workflow). It also runs on every published release and on pull requests that
+change it. The Monday 06:23 UTC run is off since 2 January 2027. To turn it on
+again, uncomment `schedule:` in the workflow file. Standard runners cost
+nothing in a public repository.
 
 `cadre-probe.mjs` holds the logic (Node 22, no dependencies). It uses only
 interfaces the shipped app already has: the Agent API connection file in the

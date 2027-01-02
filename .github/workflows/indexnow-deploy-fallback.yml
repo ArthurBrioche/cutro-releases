@@ -1,8 +1,9 @@
 name: IndexNow deployment fallback
 
 on:
-  schedule:
-    - cron: "17 * * * *"
+  # Scheduled runs are off since 2 Jan 2027. To turn them on again, uncomment:
+  # schedule:
+  #   - cron: "17 * * * *"
   workflow_dispatch:
   pull_request:
     branches:
